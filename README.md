@@ -1,57 +1,64 @@
-# Gmail Autosort (Google Sheets → Gmail)
+# Gmail Autosort
 
-Sortiert deinen Gmail-Posteingang automatisch einmal pro Tag anhand einer übersichtlichen Regeltabelle in Google Sheets – inklusive **Turbo-Suche über den Gmail-Index** (für große Posteingänge mit tausenden Mails), **„Anleitung & Legende (für Dummies)“** direkt im Sheet, **Testmodus (Dry-Run)**, **72-Stunden-Schonfrist**, **Stern-Schutz** und **Tippfehler-Schutz für Labels**.
+Ein Google Apps Script, das deinen Gmail-Posteingang einmal täglich anhand einer Regeltabelle in Google Sheets aufräumt. Passende E-Mails werden entweder mit einem vorhandenen Gmail-Label versehen und aus dem Posteingang archiviert oder in den Papierkorb verschoben.
 
-## Projektdateien
-- `Code.gs` – das komplette Google Apps Script zum direkten Einfügen in dein Google Sheet.
-- `tests/autosort.test.mjs` – automatisierte lokale Tests (Node.js) für Suchsyntax, Priorität, 72h-Frist, Pagination und Schutzmechanismen.
+## Funktionsumfang
 
----
+- **Regelverwaltung in Google Sheets:** Alle Sortierregeln, Einstellungen und Protokolle liegen direkt in einem Sheet.
+- **72-Stunden-Frist:** Neue E-Mails bleiben standardmäßig drei Tage im Posteingang liegen (bei Unterhaltungen zählt immer die letzte Nachricht). Einzelne Regeln können bei Bedarf ein eigenes Mindestalter festlegen.
+- **Sicherheitsmechanismen:** Markierte Mails (mit Stern) werden übersprungen. Unbekannte Ziel-Labels werden nicht neu angelegt, sondern als Warnung protokolliert. Vor dem Live-Betrieb lässt sich jeder Lauf im Dry-Run testen.
+- **Schnelle Suche bei großen Posteingängen:** Aktive Regeln werden über den Gmail-Suchindex vorgefiltert und gebündelt verarbeitet.
 
-## Einrichtung in 5 Minuten
+## Einrichtung
 
-### 1. Neues Google Sheet anlegen & Skript einfügen
-1. Öffne [sheets.new](https://sheets.new) und gib der Tabelle einen Namen, z. B. **„Gmail Autosort“**.
-2. Klicke oben im Menü auf **Erweiterungen → Apps Script**.
-3. Lösche den kurzen Beispielcode (`function myFunction() {}`) im Editor.
-4. Kopiere den kompletten Inhalt von `Code.gs` hinein und speichere (`Strg + S`).
-5. Lade dein Google Sheet im Browser neu (`F5`). Nach ein paar Sekunden erscheint oben das neue Menü **„Gmail Autosort“**.
+### 1. Google Sheet anlegen und Skript einfügen
 
-### 2. Tabs & Legende automatisch anlegen
-1. Klicke im Google Sheet auf **Gmail Autosort → 1. Sheet einrichten (Setup)**.
-2. Beim allerersten Start fragt Google nach Berechtigungen für dein eigenes Skript:
-   - Klicke auf **Weiter** → dein Google-Konto wählen → **Erweitert** → **Zu [Projektname] wechseln (unsicher)** → **Zulassen**.
-   - *(Hinweis: Diese Meldung erscheint bei jedem privaten Google Apps Script – der Code läuft ausschließlich in deinem eigenen Google-Konto.)*
-3. Das Skript erstellt automatisch 4 Tabs:
-   - **Regeln** – deine Sortierregeln (mit 3 pausierten Beispielen zum Abschauen)
-   - **Anleitung & Legende** – ausführlicher Spickzettel für alle Befehle, Spalten und Sonderzeichen
-   - **Einstellungen** – 72h-Standardfrist, Uhrzeit, Stern-Schutz, Limits
-   - **Log** – Protokoll aller Läufe inkl. klickbarem Link zu jeder betroffenen Mail
+1. Öffne [sheets.new](https://sheets.new) und gib der Tabelle einen Namen (z. B. `Gmail Autosort`).
+2. Öffne oben im Menü **Erweiterungen : Apps Script**.
+3. Entferne den vorhandenen Platzhaltercode (`function myFunction() {}`).
+4. Kopiere den kompletten Inhalt aus `Code.gs` in den Editor und speichere (`Strg + S` bzw. *Projekt in Drive speichern*).
+5. Lade das Google Sheet im Browser neu (`F5`). Nach wenigen Sekunden erscheint oben rechts neben *Hilfe* das Menü **Gmail Autosort**.
 
-### 3. Regeln pflegen, testen & Automatik einschalten
-1. **Gmail Autosort → 2. Gmail-Labels aktualisieren** klicken (lädt alle deine existierenden Gmail-Ordner als Dropdown in die Spalte `Ziel-Label`).
-2. Im Tab **Regeln** deine Regeln eintragen und vorne den Haken bei **Aktiv** setzen.
-3. **Gmail Autosort → 3. Testlauf starten (Dry-Run)** klicken und im Tab **Log** prüfen, welche Mails verschoben oder gelöscht *würden* (100 % sicher, verändert keine Mails).
-4. Im Tab **Einstellungen** bei Bedarf die gewünschte tägliche Uhrzeit anpassen (Standard: `3` = zwischen 03:00 und 04:00 Uhr).
-5. **Gmail Autosort → 5. Täglichen Trigger einrichten** klicken – fertig!
+### 2. Tabs automatisch einrichten
 
----
+1. Klicke im Sheet auf **Gmail Autosort : 1. Sheet einrichten (Setup)**.
+2. Beim ersten Start fragt Google einmalig nach den Berechtigungen für dein eigenes Skript: **Weiter : Google-Konto wählen : Erweitert : Zu [Projektname] wechseln (unsicher) : Zulassen**.  
+   *(Diese Meldung erscheint bei jedem privaten Apps-Script-Projekt. Das Skript läuft ausschließlich in deinem eigenen Google-Konto.)*
+3. Das Setup erstellt vier Tabs:
+   - **Regeln:** Deine Sortiertabelle mit drei deaktivierten Beispielzeilen.
+   - **Anleitung & Legende:** Übersicht über alle Spalten, Menüpunkte und Suchbefehle direkt im Sheet.
+   - **Einstellungen:** Mindestalter (Standard: 72 Stunden), tägliche Uhrzeit, Stern-Schutz und Limits.
+   - **Log:** Protokoll aller Durchläufe mit direktem Link zu jeder bearbeiteten Mail.
 
-## Kurzübersicht Suchsyntax (steht auch komplett im Tab „Anleitung & Legende“)
-| Schreibweise | Bedeutung | Beispiel |
+### 3. Regeln anlegen, testen und Automatik starten
+
+1. Klicke auf **Gmail Autosort : 2. Gmail-Labels aktualisieren**, um deine vorhandenen Gmail-Labels als Dropdown in die Spalte `Ziel-Label` zu laden.
+2. Trage im Tab **Regeln** deine Regeln ein und setze links den Haken bei **Aktiv**.
+3. Starte zum Prüfen zuerst **Gmail Autosort : 3. Testlauf starten (Dry-Run)** und kontrolliere die Treffer im Tab **Log** (dabei wird noch keine Mail verändert).
+4. Passe im Tab **Einstellungen** bei Bedarf die tägliche Uhrzeit an (Standard: `3`, also zwischen 03:00 und 04:00 Uhr).
+5. Aktiviere die Automatik über **Gmail Autosort : 5. Täglichen Trigger einrichten**.
+
+## Suchsyntax
+
+Die Regeln werden von oben nach unten ausgewertet; die erste passende aktive Regel gewinnt. Groß- und Kleinschreibung spielen bei allen Suchbegriffen keine Rolle.
+
+### 1. Mehrere Spalten in einer Zeile (UND)
+
+Alle ausgefüllten Suchspalten (`Absender`, `Betreff`, `Empfänger`, `Text`) müssen gleichzeitig zutreffen. Leere Spalten werden ignoriert. Im Alltag reicht es oft aus, nur `Absender` auszufüllen.
+
+- Nur `Absender` = `amazon`: findet alle Mails von Amazon.
+- `Absender` = `amazon` und `Betreff` = `rechnung`: findet nur Amazon-Mails mit „Rechnung“ im Betreff.
+
+### 2. Begriffe innerhalb einer Zelle
+
+Innerhalb einer einzelnen Zelle lassen sich Begriffe mit `|` (ODER) und `!` (Ausschluss) kombinieren:
+
+| Eingabe | Bedeutung | Beispiel |
 |---|---|---|
-| `wort` | enthält (Groß-/Kleinschreibung egal) | `amazon` |
-| `a \| b` | ODER – mindestens ein Begriff muss vorkommen | `amazon \| amzn` |
-| `!wort` | NICHT / Ausschluss | `!werbung` |
-| `a \| b \| !c` | Kombination: `a` oder `b`, aber nicht `c` | `amazon \| amzn \| !angebote` |
-| Mehrere Spalten | UND – alle ausgefüllten Spalten einer Zeile müssen passen | Absender `amazon` + Betreff `rechnung` |
-| `/muster/` | Regex (case-insensitive, auch `!/muster/`) | `/bestellung\s+#\d+/` |
+| `begriff` | Feld enthält den Text | `amazon` |
+| `a \| b` | Mindestens einer der Begriffe kommt vor (ODER) | `traderepublic \| trade republic` |
+| `!begriff` | Begriff darf nicht vorkommen (Ausschluss) | `!werbung` |
+| `a \| b \| !c` | `a` oder `b` passt, aber `c` kommt nicht vor | `amazon \| amzn \| !angebote` |
+| `/muster/` | Regulärer Ausdruck (optional, auch als `!/muster/`) | `/bestellung\s+#\d+/` |
 
----
-
-## Lokale Tests ausführen
-Voraussetzung: Node.js (ab Version 18, keine externen Pakete nötig).
-
-```powershell
-node --test
-```
+*Hinweis zu `Absender`:* Geprüft wird die komplette „Von“-Zeile (Anzeigename, Teil vor dem `@` und Domain hinter dem `@`). Mit `@ebay.de` grenzt du gezielt auf die Domain ein, mit `newsletter@` auf den Teil vor dem `@`.
