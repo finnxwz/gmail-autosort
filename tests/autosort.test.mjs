@@ -47,6 +47,7 @@ test('parseSettingsMap nutzt Standardwerte und parst gültige benutzerdefinierte
   assert.equal(defaults.maxThreadsPerRun, 200);
   assert.equal(defaults.maxLogRows, 1000);
   assert.equal(defaults.sendErrorEmail, true);
+  assert.equal(defaults.useTurboSearch, true);
 
   const custom = gas.parseSettingsMap([
     ['Einstellung', 'Wert', 'Erklärung'],
@@ -347,6 +348,55 @@ test('buildGmailSearchQuery berechnet sicheren older_than-Vorfilter dynamisch', 
   );
 });
 
+test('buildRuleSearchClause & buildSearchPlans erstellen schnelle Gmail-Index-Queries je Alters-Bucket', () => {
+  const gas = loadGasContext();
+  const { rules } = gas.parseRules(
+    [
+      gas.RULE_HEADERS,
+      [true, 'amazon | @amzn.to', '', '', '', '', 'Verschieben', 'Shopping/Amazon', 0, '', ''],
+      [true, '@paypal.de', 'rechnung', '', '', '', 'Verschieben', 'Finanzen', 0, '', ''],
+      [true, 'newsletter@', '', '', '', 24, 'Löschen', '', 0, '', ''],
+      [true, 'amazon', '/bestellung\\s+#\\d+/', '', '', '', 'Verschieben', 'Shopping/Amazon', 0, '', ''],
+      [true, '', '', 'ich+verein@gmail.com', '', '', 'Verschieben', 'Verein', 0, '', '']
+    ],
+    ['Shopping/Amazon', 'Finanzen', 'Verein'],
+    72
+  );
+
+  // Regel 1: ODER im Absender
+  assert.equal(gas.buildRuleSearchClause(rules[0]), '(from:amazon OR from:amzn.to)');
+  // Regel 2: UND zwischen Absender & Betreff, führendes @ bereinigt
+  assert.equal(gas.buildRuleSearchClause(rules[1]), '(from:paypal.de subject:rechnung)');
+  // Regel 3: nachgestelltes @ bereinigt
+  assert.equal(gas.buildRuleSearchClause(rules[2]), 'from:newsletter');
+  // Regel 4: Absender ist Klartext, Betreff ist Regex -> trotzdem über from:amazon indizierbar!
+  assert.equal(gas.buildRuleSearchClause(rules[3]), 'from:amazon');
+  // Regel 5: Empfänger durchsucht to UND cc
+  assert.equal(gas.buildRuleSearchClause(rules[4]), '(to:ich+verein@gmail.com OR cc:ich+verein@gmail.com)');
+
+  const plan = gas.buildSearchPlans(rules, { defaultMinAgeHours: 72, skipStarred: true, useTurboSearch: true });
+  assert.equal(plan.needsFullScan, false);
+  // 2 getrennte Buckets: 72h (older_than:2d) und 24h (ohne older_than)
+  assert.equal(plan.turboQueries.length, 2);
+  assert.match(plan.turboQueries[0], /^in:inbox -is:starred older_than:2d /);
+  assert.match(plan.turboQueries[1], /^in:inbox -is:starred from:newsletter$/);
+
+  // Reine Regex-/Ausschluss-Regel erzwingt Fallback-Scan zusätzlich zur Turbo-Suche
+  const { rules: mixedRules } = gas.parseRules(
+    [
+      gas.RULE_HEADERS,
+      [true, 'amazon', '', '', '', '', 'Verschieben', 'Shopping/Amazon', 0, '', ''],
+      [true, '!wichtig', '', '', '', '', 'Löschen', '', 0, '', '']
+    ],
+    ['Shopping/Amazon'],
+    72
+  );
+  const mixedPlan = gas.buildSearchPlans(mixedRules, { defaultMinAgeHours: 72, skipStarred: true, useTurboSearch: true });
+  assert.equal(mixedPlan.turboQueries.length, 1);
+  assert.equal(mixedPlan.needsFullScan, true);
+  assert.equal(mixedPlan.fullScanQuery, 'in:inbox -is:starred older_than:2d');
+});
+
 // ----------------------------------------------------------------------------
 // 5. END-TO-END-ORCHESTRIERUNG MIT MOCK-GOOGLE-APIS
 // ----------------------------------------------------------------------------
@@ -486,6 +536,8 @@ function createMockGasEnvironment({
           getCc: () => m.cc || '',
           isDraft: () => Boolean(m.isDraft),
           isInTrash: () => Boolean(m.isInTrash),
+          isStarred: () => Boolean(t.starred),
+          getDate: () => new Date(m.dateMs ?? t.lastMessageDateMs),
           getPlainBody: () => m.body || ''
         })),
       moveToArchive() {
@@ -550,11 +602,25 @@ function createMockGasEnvironment({
     GmailApp: {
       getUserLabels: () => Array.from(labelObjects.values()),
       getAliases: () => aliases,
+      getMessagesForThreads: (threadList) => threadList.map((wt) => wt.getMessages()),
       search: (query, start, max) => {
         const skipStarred = query.includes('-is:starred');
-        const currentInbox = wrappedThreads.filter(
-          (wt) => wt._raw._inInbox && (!skipStarred || !wt._raw.starred)
+        // Einfache Simulation der Gmail-Index-Vorfilterung (from:...) für Turbo-Tests
+        const fromMatches = [...query.matchAll(/from:([^\s()]+)/g)].map((m) =>
+          m[1].replace(/^"|"$/g, '').toLowerCase()
         );
+        const currentInbox = wrappedThreads.filter((wt) => {
+          if (!wt._raw._inInbox) return false;
+          if (skipStarred && wt._raw.starred) return false;
+          if (fromMatches.length > 0) {
+            const anyFromHit = wt._raw.messages.some((msg) => {
+              const lowerFrom = (msg.from || '').toLowerCase();
+              return fromMatches.some((term) => lowerFrom.includes(term));
+            });
+            if (!anyFromHit) return false;
+          }
+          return true;
+        });
         return currentInbox.slice(start, start + max);
       },
       sendEmail: (to, subject, body) => {
@@ -737,6 +803,10 @@ test('End-to-End: Pagination überspringt bei Live-Archivierung über mehrere Se
 
   const env = createMockGasEnvironment({
     labelNames: ['Shopping/Amazon'],
+    settingsRows: [
+      ['Einstellung', 'Wert', 'Erklärung'],
+      ['Turbo-Suche (Gmail-Index nutzen)', false, '']
+    ],
     rulesRows: [
       ['Aktiv', 'Absender', 'Betreff', 'Empfänger', 'Text', 'Min. Alter (h)', 'Aktion', 'Ziel-Label', 'Treffer', 'Zuletzt genutzt', 'Notiz'],
       [true, 'amazon', '', '', '', '', 'Verschieben', 'Shopping/Amazon', 0, '', '']
@@ -746,12 +816,75 @@ test('End-to-End: Pagination überspringt bei Live-Archivierung über mehrere Se
 
   const summary = env.gas.executeAutosort_(false, false);
 
+  assert.equal(summary.searchMode, 'Komplett-Scan');
   assert.equal(summary.movedCount, 60, 'Alle 60 Amazon-Threads über beide Seiten müssen verschoben sein');
   assert.equal(summary.unmatchedCount, 60);
   const remainingAmazon = env.wrappedThreads.filter(
     (wt) => wt._raw._inInbox && wt._raw.messages[0].from.includes('amazon')
   );
   assert.equal(remainingAmazon.length, 0);
+});
+
+test('End-to-End: Turbo-Suche verarbeitet auch > 100 Treffer (150 Mails über 2 Seiten) verlustfrei', () => {
+  const now = Date.now();
+  const h = (hrs) => now - hrs * 3600000;
+
+  const threads = Array.from({ length: 150 }, (_, i) => ({
+    id: `turbo-page-${i}`,
+    lastMessageDateMs: h(100),
+    messages: [{ from: `order-${i}@amazon.de`, subject: `Bestellung #${i}` }]
+  }));
+
+  const env = createMockGasEnvironment({
+    labelNames: ['Shopping/Amazon'],
+    rulesRows: [
+      ['Aktiv', 'Absender', 'Betreff', 'Empfänger', 'Text', 'Min. Alter (h)', 'Aktion', 'Ziel-Label', 'Treffer', 'Zuletzt genutzt', 'Notiz'],
+      [true, 'amazon', '', '', '', '', 'Verschieben', 'Shopping/Amazon', 0, '', '']
+    ],
+    inboxThreads: threads
+  });
+
+  const summary = env.gas.executeAutosort_(false, false);
+  assert.equal(summary.searchMode, 'Turbo-Suche (Gmail-Index)');
+  assert.equal(summary.movedCount, 150);
+  assert.equal(env.wrappedThreads.filter((wt) => wt._raw._inInbox).length, 0);
+});
+
+test('End-to-End: Turbo-Suche findet 5 Treffer ganz hinten in 5.000 Posteingangs-Mails, ohne die 4.995 anderen anzufassen', () => {
+  const now = Date.now();
+  const h = (hrs) => now - hrs * 3600000;
+
+  const threads = [];
+  for (let i = 0; i < 4995; i++) {
+    threads.push({
+      id: `noise-${i}`,
+      lastMessageDateMs: h(200),
+      messages: [{ from: `irgendwer-${i}@example.org`, subject: `Alte Mail #${i}` }]
+    });
+  }
+  for (let j = 0; j < 5; j++) {
+    threads.push({
+      id: `deep-amazon-${j}`,
+      lastMessageDateMs: h(200),
+      messages: [{ from: `auto@amazon.de`, subject: `Alte Bestellung #${j}` }]
+    });
+  }
+
+  const env = createMockGasEnvironment({
+    labelNames: ['Shopping/Amazon'],
+    rulesRows: [
+      ['Aktiv', 'Absender', 'Betreff', 'Empfänger', 'Text', 'Min. Alter (h)', 'Aktion', 'Ziel-Label', 'Treffer', 'Zuletzt genutzt', 'Notiz'],
+      [true, 'amazon', '', '', '', '', 'Verschieben', 'Shopping/Amazon', 0, '', '']
+    ],
+    inboxThreads: threads
+  });
+
+  const summary = env.gas.executeAutosort_(false, false);
+
+  assert.equal(summary.searchMode, 'Turbo-Suche (Gmail-Index)');
+  assert.equal(summary.scannedThreads, 5, 'Darf nur die 5 Treffer aus dem Gmail-Index prüfen, nicht alle 5.000!');
+  assert.equal(summary.movedCount, 5);
+  assert.equal(summary.stoppedEarlyReason, '');
 });
 
 test('End-to-End: installDailyTrigger vermeidet doppelte Trigger und nutzt Uhrzeit aus Einstellungen', () => {
