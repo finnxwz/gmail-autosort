@@ -348,7 +348,7 @@ test('buildGmailSearchQuery berechnet sicheren older_than-Vorfilter dynamisch', 
   );
 });
 
-test('buildRuleSearchClause & buildSearchPlans erstellen schnelle Gmail-Index-Queries je Alters-Bucket', () => {
+test('buildRuleSearchTerms & buildSearchPlans erstellen strikt flache Gmail-Queries (ohne verschachtelte Klammern)', () => {
   const gas = loadGasContext();
   const { rules } = gas.parseRules(
     [
@@ -356,30 +356,35 @@ test('buildRuleSearchClause & buildSearchPlans erstellen schnelle Gmail-Index-Qu
       [true, 'amazon | @amzn.to', '', '', '', '', 'Verschieben', 'Shopping/Amazon', 0, '', ''],
       [true, '@paypal.de', 'rechnung', '', '', '', 'Verschieben', 'Finanzen', 0, '', ''],
       [true, 'newsletter@', '', '', '', 24, 'Löschen', '', 0, '', ''],
-      [true, 'amazon', '/bestellung\\s+#\\d+/', '', '', '', 'Verschieben', 'Shopping/Amazon', 0, '', ''],
+      [true, 'ebay', '/bestellung\\s+#\\d+/', '', '', '', 'Verschieben', 'Shopping/Amazon', 0, '', ''],
       [true, '', '', 'ich+verein@gmail.com', '', '', 'Verschieben', 'Verein', 0, '', '']
     ],
     ['Shopping/Amazon', 'Finanzen', 'Verein'],
     72
   );
 
-  // Regel 1: ODER im Absender
-  assert.equal(gas.buildRuleSearchClause(rules[0]), '(from:amazon OR from:amzn.to)');
-  // Regel 2: UND zwischen Absender & Betreff, führendes @ bereinigt
-  assert.equal(gas.buildRuleSearchClause(rules[1]), '(from:paypal.de subject:rechnung)');
-  // Regel 3: nachgestelltes @ bereinigt
-  assert.equal(gas.buildRuleSearchClause(rules[2]), 'from:newsletter');
-  // Regel 4: Absender ist Klartext, Betreff ist Regex -> trotzdem über from:amazon indizierbar!
-  assert.equal(gas.buildRuleSearchClause(rules[3]), 'from:amazon');
-  // Regel 5: Empfänger durchsucht to UND cc
-  assert.equal(gas.buildRuleSearchClause(rules[4]), '(to:ich+verein@gmail.com OR cc:ich+verein@gmail.com)');
+  // Regel 1: Wort ohne Punkt -> freies Wort „amazon“; Domain mit Punkt -> „from:amzn.to“
+  assert.deepEqual(Array.from(gas.buildRuleSearchTerms(rules[0])), ['amazon', 'from:amzn.to']);
+  // Regel 2: Beste Spalte (Absender) genügt als flacher Vorfilter
+  assert.deepEqual(Array.from(gas.buildRuleSearchTerms(rules[1])), ['from:paypal.de']);
+  // Regel 3: Nachgestelltes @ bereinigt -> freies Wort „newsletter“
+  assert.deepEqual(Array.from(gas.buildRuleSearchTerms(rules[2])), ['newsletter']);
+  // Regel 4: Absender ist Klartext, Betreff ist Regex -> trotzdem über „ebay“ indizierbar!
+  assert.deepEqual(Array.from(gas.buildRuleSearchTerms(rules[3])), ['ebay']);
+  // Regel 5: Empfänger erzeugt flache to: + cc: Begriffe ohne Klammer-Verschachtelung
+  assert.deepEqual(Array.from(gas.buildRuleSearchTerms(rules[4])), ['to:ich+verein@gmail.com', 'cc:ich+verein@gmail.com']);
 
   const plan = gas.buildSearchPlans(rules, { defaultMinAgeHours: 72, skipStarred: true, useTurboSearch: true });
   assert.equal(plan.needsFullScan, false);
   // 2 getrennte Buckets: 72h (older_than:2d) und 24h (ohne older_than)
   assert.equal(plan.turboQueries.length, 2);
   assert.match(plan.turboQueries[0], /^in:inbox -is:starred older_than:2d /);
-  assert.match(plan.turboQueries[1], /^in:inbox -is:starred from:newsletter$/);
+  assert.equal(plan.turboQueries[1], 'in:inbox -is:starred newsletter');
+
+  // Keine verschachtelten Klammern in irgendeiner Gmail-Query!
+  for (const q of plan.turboQueries) {
+    assert.doesNotMatch(q, /\([^()]*\(/, `Query darf keine verschachtelten Klammern enthalten: ${q}`);
+  }
 
   // Reine Regex-/Ausschluss-Regel erzwingt Fallback-Scan zusätzlich zur Turbo-Suche
   const { rules: mixedRules } = gas.parseRules(
@@ -605,19 +610,40 @@ function createMockGasEnvironment({
       getMessagesForThreads: (threadList) => threadList.map((wt) => wt.getMessages()),
       search: (query, start, max) => {
         const skipStarred = query.includes('-is:starred');
-        // Einfache Simulation der Gmail-Index-Vorfilterung (from:...) für Turbo-Tests
-        const fromMatches = [...query.matchAll(/from:([^\s()]+)/g)].map((m) =>
-          m[1].replace(/^"|"$/g, '').toLowerCase()
-        );
+        // Extrahiere alle Turbo-Suchbegriffe hinter Basis-Operatoren (in:inbox, -is:starred, older_than:...)
+        const stripped = query
+          .replace(/\bin:inbox\b/g, '')
+          .replace(/-is:starred\b/g, '')
+          .replace(/\bolder_than:\d+d\b/g, '')
+          .trim();
+
+        const rawTerms = stripped
+          ? stripped
+              .replace(/^\(|\)$/g, '')
+              .split(/\s+OR\s+/)
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : [];
+
         const currentInbox = wrappedThreads.filter((wt) => {
           if (!wt._raw._inInbox) return false;
           if (skipStarred && wt._raw.starred) return false;
-          if (fromMatches.length > 0) {
-            const anyFromHit = wt._raw.messages.some((msg) => {
-              const lowerFrom = (msg.from || '').toLowerCase();
-              return fromMatches.some((term) => lowerFrom.includes(term));
+          if (rawTerms.length > 0) {
+            return wt._raw.messages.some((msg) => {
+              const fromLower = (msg.from || '').toLowerCase();
+              const subjLower = (msg.subject || '').toLowerCase();
+              const toLower = ((msg.to || '') + ' ' + (msg.cc || '')).toLowerCase();
+              const bodyLower = (msg.body || '').toLowerCase();
+              const allLower = `${fromLower} ${subjLower} ${toLower} ${bodyLower}`;
+
+              return rawTerms.some((term) => {
+                const clean = (v) => v.replace(/^"|"$/g, '').toLowerCase();
+                if (term.startsWith('from:')) return fromLower.includes(clean(term.slice(5)));
+                if (term.startsWith('subject:')) return subjLower.includes(clean(term.slice(8)));
+                if (term.startsWith('to:') || term.startsWith('cc:')) return toLower.includes(clean(term.slice(3)));
+                return allLower.includes(clean(term));
+              });
             });
-            if (!anyFromHit) return false;
           }
           return true;
         });
@@ -885,6 +911,30 @@ test('End-to-End: Turbo-Suche findet 5 Treffer ganz hinten in 5.000 Posteingangs
   assert.equal(summary.scannedThreads, 5, 'Darf nur die 5 Treffer aus dem Gmail-Index prüfen, nicht alle 5.000!');
   assert.equal(summary.movedCount, 5);
   assert.equal(summary.stoppedEarlyReason, '');
+});
+
+test('End-to-End: Turbo-Suche mit freiem Wort „ebay“ findet Subdomains (@reply1.ebay.de) und lehnt Text-Erwähnungen Dritter ab', () => {
+  const now = Date.now();
+  const h = (hrs) => now - hrs * 3600000;
+
+  const env = createMockGasEnvironment({
+    labelNames: ['Shopping/eBay'],
+    rulesRows: [
+      ['Aktiv', 'Absender', 'Betreff', 'Empfänger', 'Text', 'Min. Alter (h)', 'Aktion', 'Ziel-Label', 'Treffer', 'Zuletzt genutzt', 'Notiz'],
+      [true, 'ebay', '', '', '', '', 'Verschieben', 'Shopping/eBay', 0, '', '']
+    ],
+    inboxThreads: [
+      { id: 'ebay-sub', lastMessageDateMs: h(336), messages: [{ from: 'Kundenservice <noreply@reply1.ebay.de>', subject: 'Ihr Gebot' }] },
+      { id: 'friend-mention', lastMessageDateMs: h(336), messages: [{ from: 'Max <max@web.de>', subject: 'Frage', body: 'Hast du bei ebay geschaut?' }] }
+    ]
+  });
+
+  const summary = env.gas.executeAutosort_(false, false);
+
+  assert.equal(summary.movedCount, 1);
+  assert.equal(summary.unmatchedCount, 1);
+  assert.equal(env.wrappedThreads[0]._raw._inInbox, false);
+  assert.equal(env.wrappedThreads[1]._raw._inInbox, true);
 });
 
 test('End-to-End: installDailyTrigger vermeidet doppelte Trigger und nutzt Uhrzeit aus Einstellungen', () => {
