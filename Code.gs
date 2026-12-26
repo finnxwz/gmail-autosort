@@ -995,19 +995,25 @@ function toGmailSearchTerm_(needle) {
 }
 
 /**
- * Erzeugt eine Gmail-Suchklausel für eine einzelne Filterspalte, falls alle
- * positiven Begriffe der Spalte einfache Text-Suchbegriffe (keine Regexe) sind.
+ * Erzeugt flache, atomare Gmail-Suchbegriffe für eine einzelne Filterspalte, falls alle
+ * positiven Begriffe der Spalte einfache Klartext-Begriffe (keine Regexe) sind.
+ *
+ * Wichtig wegen Gmail-Suchindex-Eigenheiten:
+ * - Bei `from`: Wörter OHNE Punkt/`@` (z. B. `ebay`, `amazon`) werden als freies Wort
+ *   gesucht, da `from:ebay` in Gmail Subdomains wie `@reply.ebay.de` verfehlen kann.
+ *   Die exakte Prüfung auf die Absender-Zeile erfolgt danach immer in JavaScript!
+ * - Domains/Adressen MIT Punkt/`@` (z. B. `ebay.de`, `info@ebay.de`) nutzen `from:`.
  *
  * @param {Object} fieldMatcher
  * @param {'from'|'subject'|'to'|'body'} fieldType
- * @return {string|null}
+ * @return {Array<string>|null}
  */
-function buildFieldSearchClause_(fieldMatcher, fieldType) {
+function buildFieldSearchTerms_(fieldMatcher, fieldType) {
   if (!fieldMatcher || fieldMatcher.empty || fieldMatcher.positive.length === 0) {
     return null;
   }
 
-  var clauses = [];
+  var terms = [];
   for (var i = 0; i < fieldMatcher.positive.length; i++) {
     var m = fieldMatcher.positive[i];
     if (m.type !== 'substring') {
@@ -1019,54 +1025,52 @@ function buildFieldSearchClause_(fieldMatcher, fieldType) {
     }
 
     if (fieldType === 'from') {
-      clauses.push('from:' + term);
+      var hasDomainOrAddress = term.indexOf('.') !== -1 || term.indexOf('@') !== -1;
+      terms.push(hasDomainOrAddress ? 'from:' + term : term);
     } else if (fieldType === 'subject') {
-      clauses.push('subject:' + term);
+      terms.push('subject:' + term);
     } else if (fieldType === 'to') {
-      clauses.push('(to:' + term + ' OR cc:' + term + ')');
+      terms.push('to:' + term);
+      terms.push('cc:' + term);
     } else {
-      clauses.push(term);
+      terms.push(term);
     }
   }
 
-  if (clauses.length === 1) {
-    return clauses[0];
-  }
-  return '(' + clauses.join(' OR ') + ')';
+  return terms;
 }
 
 /**
- * Erzeugt eine Gmail-Suchklausel für eine Regel (AND über alle indizierbaren Spalten).
+ * Liefert flache, atomare Gmail-Suchbegriffe (OHNE verschachtelte Klammern!) für eine Regel.
+ * Da mehrere Spalten UND-verknüpft sind, reicht die beste/engste durchsuchbare Spalte
+ * (Priorität: Absender > Betreff > Empfänger > Text) als 100 % verlustfreier Vorfilter.
  * Gibt `null` zurück, wenn die Regel nur Regexe oder reine `!`-Ausschlüsse enthält.
  *
  * @param {Object} rule
- * @return {string|null}
+ * @return {Array<string>|null}
  */
-function buildRuleSearchClause(rule) {
-  var parts = [];
-  var fromClause = buildFieldSearchClause_(rule.from, 'from');
-  var subjectClause = buildFieldSearchClause_(rule.subject, 'subject');
-  var toClause = buildFieldSearchClause_(rule.to, 'to');
-  var bodyClause = buildFieldSearchClause_(rule.body, 'body');
+function buildRuleSearchTerms(rule) {
+  var candidates = [
+    { matcher: rule.from, type: 'from' },
+    { matcher: rule.subject, type: 'subject' },
+    { matcher: rule.to, type: 'to' },
+    { matcher: rule.body, type: 'body' }
+  ];
 
-  if (fromClause) parts.push(fromClause);
-  if (subjectClause) parts.push(subjectClause);
-  if (toClause) parts.push(toClause);
-  if (bodyClause) parts.push(bodyClause);
+  for (var i = 0; i < candidates.length; i++) {
+    var terms = buildFieldSearchTerms_(candidates[i].matcher, candidates[i].type);
+    if (terms && terms.length > 0) {
+      return terms;
+    }
+  }
 
-  if (parts.length === 0) {
-    return null;
-  }
-  if (parts.length === 1) {
-    return parts[0];
-  }
-  return '(' + parts.join(' ') + ')';
+  return null;
 }
 
 /**
  * Erstellt einen optimalen Suchplan für Gmail:
- * - Im Turbo-Modus werden alle indizierbaren Regeln in wenige schnelle Gmail-Queries
- *   gepackt (durchsucht selbst 20.000+ Mails in < 1 Sekunde).
+ * - Im Turbo-Modus werden alle indizierbaren Regeln als strikt FLACHE OR-Queries ohne
+ *   verschachtelte Klammern gebaut (Gmail-Parser unterstützt keine verschachtelten Klammern!).
  * - Nur falls eine aktive Regel gar keinen positiven Klartext-Begriff enthält
  *   (z. B. reines Regex oder reines `!werbung`), wird zusätzlich ein Komplett-Scan geplant.
  *
@@ -1083,26 +1087,29 @@ function buildSearchPlans(runnableRules, settings) {
     };
   }
 
-  var clauseMap = {};
+  var termMap = {};
   var uniqueItems = [];
   var needsFullScan = false;
 
   for (var i = 0; i < runnableRules.length; i++) {
     var rule = runnableRules[i];
-    var clause = buildRuleSearchClause(rule);
-    if (!clause) {
+    var terms = buildRuleSearchTerms(rule);
+    if (!terms || terms.length === 0) {
       needsFullScan = true;
       continue;
     }
 
-    if (clauseMap[clause]) {
-      if (rule.minAgeHours < clauseMap[clause].minAgeHours) {
-        clauseMap[clause].minAgeHours = rule.minAgeHours;
+    for (var t = 0; t < terms.length; t++) {
+      var term = terms[t];
+      if (termMap[term]) {
+        if (rule.minAgeHours < termMap[term].minAgeHours) {
+          termMap[term].minAgeHours = rule.minAgeHours;
+        }
+      } else {
+        var item = { term: term, minAgeHours: rule.minAgeHours };
+        termMap[term] = item;
+        uniqueItems.push(item);
       }
-    } else {
-      var item = { clause: clause, minAgeHours: rule.minAgeHours };
-      clauseMap[clause] = item;
-      uniqueItems.push(item);
     }
   }
 
@@ -1120,7 +1127,7 @@ function buildSearchPlans(runnableRules, settings) {
     buckets[bucketKey].items.push(it);
   }
 
-  // Klauseln je Bucket in kompakte OR-Blöcke packen (sicher unterhalb des Gmail-Query-Limits)
+  // Atomare Begriffe je Bucket in flache OR-Blöcke packen (strikt 1 Klammer-Ebene, kein Nesting!)
   var turboQueries = [];
   for (var k = 0; k < bucketOrder.length; k++) {
     var bucket = buckets[bucketOrder[k]];
@@ -1129,7 +1136,7 @@ function buildSearchPlans(runnableRules, settings) {
 
     for (var j = 0; j < bucket.items.length; j++) {
       var entry = bucket.items[j];
-      var addedLen = entry.clause.length + (currentChunk.length > 0 ? 4 : 0);
+      var addedLen = entry.term.length + (currentChunk.length > 0 ? 4 : 0);
       if (currentChunk.length > 0 && currentLen + addedLen > MAX_GMAIL_QUERY_CLAUSE_LEN) {
         turboQueries.push(buildChunkQuery_(currentChunk, settings.skipStarred, bucket.safeDays));
         currentChunk = [];
@@ -1151,7 +1158,7 @@ function buildSearchPlans(runnableRules, settings) {
 }
 
 /**
- * @param {Array<{clause: string}>} chunk
+ * @param {Array<{term: string}>} chunk
  * @param {boolean} skipStarred
  * @param {number} safeDays
  * @return {string}
@@ -1164,11 +1171,11 @@ function buildChunkQuery_(chunk, skipStarred, safeDays) {
   if (safeDays >= 1) {
     parts.push('older_than:' + safeDays + 'd');
   }
-  var clauses = [];
+  var terms = [];
   for (var i = 0; i < chunk.length; i++) {
-    clauses.push(chunk[i].clause);
+    terms.push(chunk[i].term);
   }
-  parts.push(clauses.length === 1 ? clauses[0] : '(' + clauses.join(' OR ') + ')');
+  parts.push(terms.length === 1 ? terms[0] : '(' + terms.join(' OR ') + ')');
   return parts.join(' ');
 }
 
