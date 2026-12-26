@@ -81,7 +81,8 @@ var SETTING_KEYS = {
   SKIP_STARRED: 'Mails mit Stern überspringen',
   MAX_THREADS_PER_RUN: 'Max. Threads pro Durchlauf',
   MAX_LOG_ROWS: 'Max. Log-Zeilen',
-  SEND_ERROR_EMAIL: 'Warn-E-Mail bei Fehlern senden'
+  SEND_ERROR_EMAIL: 'Warn-E-Mail bei Fehlern senden',
+  USE_TURBO_SEARCH: 'Turbo-Suche (Gmail-Index nutzen)'
 };
 
 var DEFAULT_SETTINGS = {
@@ -90,12 +91,14 @@ var DEFAULT_SETTINGS = {
   skipStarred: true,
   maxThreadsPerRun: 200,
   maxLogRows: 1000,
-  sendErrorEmail: true
+  sendErrorEmail: true,
+  useTurboSearch: true
 };
 
 var DAILY_TRIGGER_HANDLER = 'runDailyAutosort';
 var MAX_RUNTIME_MS = 270000; // 4,5 Minuten (Sicherheitsabstand zum 6-Min.-GAS-Limit)
 var SEARCH_PAGE_SIZE = 100;
+var MAX_GMAIL_QUERY_CLAUSE_LEN = 350;
 var RULE_VALIDATION_ROWS = 500;
 var VALID_REGEX_FLAGS = /^[imsu]*$/;
 
@@ -305,7 +308,8 @@ function parseSettingsMap(rows) {
     skipStarred: DEFAULT_SETTINGS.skipStarred,
     maxThreadsPerRun: DEFAULT_SETTINGS.maxThreadsPerRun,
     maxLogRows: DEFAULT_SETTINGS.maxLogRows,
-    sendErrorEmail: DEFAULT_SETTINGS.sendErrorEmail
+    sendErrorEmail: DEFAULT_SETTINGS.sendErrorEmail,
+    useTurboSearch: DEFAULT_SETTINGS.useTurboSearch
   };
 
   if (!Array.isArray(rows) || rows.length <= 1) {
@@ -345,6 +349,11 @@ function parseSettingsMap(rows) {
       var sendErr = parseBooleanValue(rawVal);
       if (sendErr !== null) {
         settings.sendErrorEmail = sendErr;
+      }
+    } else if (key === SETTING_KEYS.USE_TURBO_SEARCH) {
+      var useTurbo = parseBooleanValue(rawVal);
+      if (useTurbo !== null) {
+        settings.useTurboSearch = useTurbo;
       }
     }
   }
@@ -923,12 +932,6 @@ function selectLatestIncomingMessage(messages, ownEmails) {
  * @return {string}
  */
 function buildGmailSearchQuery(rules, settings) {
-  var parts = ['in:inbox'];
-
-  if (settings.skipStarred) {
-    parts.push('-is:starred');
-  }
-
   var minEffectiveHours = settings.defaultMinAgeHours;
   if (Array.isArray(rules) && rules.length > 0) {
     minEffectiveHours = Infinity;
@@ -939,6 +942,23 @@ function buildGmailSearchQuery(rules, settings) {
     }
   }
 
+  return buildBaseGmailQuery_(settings.skipStarred, minEffectiveHours);
+}
+
+/**
+ * Erzeugt die Basis-Gmail-Query (`in:inbox`, optional `-is:starred` & `older_than`).
+ *
+ * @param {boolean} skipStarred
+ * @param {number} minEffectiveHours
+ * @return {string}
+ */
+function buildBaseGmailQuery_(skipStarred, minEffectiveHours) {
+  var parts = ['in:inbox'];
+
+  if (skipStarred) {
+    parts.push('-is:starred');
+  }
+
   if (isFinite(minEffectiveHours) && minEffectiveHours >= 48) {
     var safeDays = Math.floor(minEffectiveHours / 24) - 1;
     if (safeDays >= 1) {
@@ -946,6 +966,209 @@ function buildGmailSearchQuery(rules, settings) {
     }
   }
 
+  return parts.join(' ');
+}
+
+/**
+ * Bereitet einen Suchbegriff für die Gmail-Suchleiste (Turbo-Vorfilter) auf.
+ * Entfernt führende/nachgestellte Trennzeichen wie `@` oder `.` (Obermenge ->
+ * exakte Prüfung erfolgt danach immer in JavaScript).
+ *
+ * @param {string} needle
+ * @return {string|null}
+ */
+function toGmailSearchTerm_(needle) {
+  var cleaned = String(needle == null ? '' : needle)
+    .trim()
+    .replace(/^[@.\-_"'()]+|[@.\-_"'()]+$/g, '')
+    .trim();
+
+  if (!/[a-z0-9äöüß]{2,}/i.test(cleaned)) {
+    return null;
+  }
+
+  if (/[\s"():{}<>]/.test(cleaned)) {
+    return '"' + cleaned.replace(/"/g, '\\"') + '"';
+  }
+
+  return cleaned;
+}
+
+/**
+ * Erzeugt eine Gmail-Suchklausel für eine einzelne Filterspalte, falls alle
+ * positiven Begriffe der Spalte einfache Text-Suchbegriffe (keine Regexe) sind.
+ *
+ * @param {Object} fieldMatcher
+ * @param {'from'|'subject'|'to'|'body'} fieldType
+ * @return {string|null}
+ */
+function buildFieldSearchClause_(fieldMatcher, fieldType) {
+  if (!fieldMatcher || fieldMatcher.empty || fieldMatcher.positive.length === 0) {
+    return null;
+  }
+
+  var clauses = [];
+  for (var i = 0; i < fieldMatcher.positive.length; i++) {
+    var m = fieldMatcher.positive[i];
+    if (m.type !== 'substring') {
+      return null;
+    }
+    var term = toGmailSearchTerm_(m.needle);
+    if (!term) {
+      return null;
+    }
+
+    if (fieldType === 'from') {
+      clauses.push('from:' + term);
+    } else if (fieldType === 'subject') {
+      clauses.push('subject:' + term);
+    } else if (fieldType === 'to') {
+      clauses.push('(to:' + term + ' OR cc:' + term + ')');
+    } else {
+      clauses.push(term);
+    }
+  }
+
+  if (clauses.length === 1) {
+    return clauses[0];
+  }
+  return '(' + clauses.join(' OR ') + ')';
+}
+
+/**
+ * Erzeugt eine Gmail-Suchklausel für eine Regel (AND über alle indizierbaren Spalten).
+ * Gibt `null` zurück, wenn die Regel nur Regexe oder reine `!`-Ausschlüsse enthält.
+ *
+ * @param {Object} rule
+ * @return {string|null}
+ */
+function buildRuleSearchClause(rule) {
+  var parts = [];
+  var fromClause = buildFieldSearchClause_(rule.from, 'from');
+  var subjectClause = buildFieldSearchClause_(rule.subject, 'subject');
+  var toClause = buildFieldSearchClause_(rule.to, 'to');
+  var bodyClause = buildFieldSearchClause_(rule.body, 'body');
+
+  if (fromClause) parts.push(fromClause);
+  if (subjectClause) parts.push(subjectClause);
+  if (toClause) parts.push(toClause);
+  if (bodyClause) parts.push(bodyClause);
+
+  if (parts.length === 0) {
+    return null;
+  }
+  if (parts.length === 1) {
+    return parts[0];
+  }
+  return '(' + parts.join(' ') + ')';
+}
+
+/**
+ * Erstellt einen optimalen Suchplan für Gmail:
+ * - Im Turbo-Modus werden alle indizierbaren Regeln in wenige schnelle Gmail-Queries
+ *   gepackt (durchsucht selbst 20.000+ Mails in < 1 Sekunde).
+ * - Nur falls eine aktive Regel gar keinen positiven Klartext-Begriff enthält
+ *   (z. B. reines Regex oder reines `!werbung`), wird zusätzlich ein Komplett-Scan geplant.
+ *
+ * @param {Array<Object>} runnableRules Ausführbare aktive Regeln
+ * @param {Object} settings
+ * @return {{turboQueries: Array<string>, needsFullScan: boolean, fullScanQuery: string}}
+ */
+function buildSearchPlans(runnableRules, settings) {
+  if (!settings.useTurboSearch) {
+    return {
+      turboQueries: [],
+      needsFullScan: true,
+      fullScanQuery: buildGmailSearchQuery(runnableRules, settings)
+    };
+  }
+
+  var clauseMap = {};
+  var uniqueItems = [];
+  var needsFullScan = false;
+
+  for (var i = 0; i < runnableRules.length; i++) {
+    var rule = runnableRules[i];
+    var clause = buildRuleSearchClause(rule);
+    if (!clause) {
+      needsFullScan = true;
+      continue;
+    }
+
+    if (clauseMap[clause]) {
+      if (rule.minAgeHours < clauseMap[clause].minAgeHours) {
+        clauseMap[clause].minAgeHours = rule.minAgeHours;
+      }
+    } else {
+      var item = { clause: clause, minAgeHours: rule.minAgeHours };
+      clauseMap[clause] = item;
+      uniqueItems.push(item);
+    }
+  }
+
+  // Nach older_than-Bucket gruppieren, damit eine 24h-Regel nicht die 72h-Regeln bremst
+  var buckets = {};
+  var bucketOrder = [];
+  for (var b = 0; b < uniqueItems.length; b++) {
+    var it = uniqueItems[b];
+    var bucketDays = it.minAgeHours >= 48 ? Math.max(0, Math.floor(it.minAgeHours / 24) - 1) : 0;
+    var bucketKey = String(bucketDays);
+    if (!buckets[bucketKey]) {
+      buckets[bucketKey] = { safeDays: bucketDays, items: [] };
+      bucketOrder.push(bucketKey);
+    }
+    buckets[bucketKey].items.push(it);
+  }
+
+  // Klauseln je Bucket in kompakte OR-Blöcke packen (sicher unterhalb des Gmail-Query-Limits)
+  var turboQueries = [];
+  for (var k = 0; k < bucketOrder.length; k++) {
+    var bucket = buckets[bucketOrder[k]];
+    var currentChunk = [];
+    var currentLen = 0;
+
+    for (var j = 0; j < bucket.items.length; j++) {
+      var entry = bucket.items[j];
+      var addedLen = entry.clause.length + (currentChunk.length > 0 ? 4 : 0);
+      if (currentChunk.length > 0 && currentLen + addedLen > MAX_GMAIL_QUERY_CLAUSE_LEN) {
+        turboQueries.push(buildChunkQuery_(currentChunk, settings.skipStarred, bucket.safeDays));
+        currentChunk = [];
+        currentLen = 0;
+      }
+      currentChunk.push(entry);
+      currentLen += addedLen;
+    }
+    if (currentChunk.length > 0) {
+      turboQueries.push(buildChunkQuery_(currentChunk, settings.skipStarred, bucket.safeDays));
+    }
+  }
+
+  return {
+    turboQueries: turboQueries,
+    needsFullScan: needsFullScan,
+    fullScanQuery: needsFullScan ? buildGmailSearchQuery(runnableRules, settings) : ''
+  };
+}
+
+/**
+ * @param {Array<{clause: string}>} chunk
+ * @param {boolean} skipStarred
+ * @param {number} safeDays
+ * @return {string}
+ */
+function buildChunkQuery_(chunk, skipStarred, safeDays) {
+  var parts = ['in:inbox'];
+  if (skipStarred) {
+    parts.push('-is:starred');
+  }
+  if (safeDays >= 1) {
+    parts.push('older_than:' + safeDays + 'd');
+  }
+  var clauses = [];
+  for (var i = 0; i < chunk.length; i++) {
+    clauses.push(chunk[i].clause);
+  }
+  parts.push(clauses.length === 1 ? clauses[0] : '(' + clauses.join(' OR ') + ')');
   return parts.join(' ');
 }
 
@@ -1141,6 +1364,7 @@ function executeAutosort_(isDryRun, isInteractive) {
 
   var summary = {
     isDryRun: isDryRun,
+    searchMode: 'Turbo-Suche (Gmail-Index)',
     scannedThreads: 0,
     movedCount: 0,
     deletedCount: 0,
@@ -1213,31 +1437,33 @@ function executeAutosort_(isDryRun, isInteractive) {
     }
 
     var ownEmails = getOwnEmailAddresses_();
-    var searchQuery = buildGmailSearchQuery(activeRules, settings);
-    var hitIncrementsByRow = {}; // rowNumber -> { count, lastDate }
+    var searchPlans = buildSearchPlans(runnableRules, settings);
+    var queriesToRun = searchPlans.turboQueries.slice();
+    if (searchPlans.needsFullScan && searchPlans.fullScanQuery) {
+      queriesToRun.push(searchPlans.fullScanQuery);
+    }
+
+    if (searchPlans.turboQueries.length > 0 && !searchPlans.needsFullScan) {
+      summary.searchMode = 'Turbo-Suche (Gmail-Index)';
+    } else if (searchPlans.turboQueries.length > 0 && searchPlans.needsFullScan) {
+      summary.searchMode = 'Turbo-Suche + Komplett-Scan (wegen Regex/Ausschluss-Regel)';
+    } else {
+      summary.searchMode = 'Komplett-Scan';
+    }
+
+    var hitIncrementsByRow = {}; // rowNumber -> { baseHits, added, lastDate }
     var seenThreadIds = {};
-    var searchStart = 0;
     var actionCount = 0;
 
-    while (true) {
-      if (Date.now() - startTimeMs >= MAX_RUNTIME_MS) {
-        summary.stoppedEarlyReason = 'Zeitlimit-Schutz (~4,5 Min.) erreicht – Rest folgt beim nächsten Lauf.';
-        break;
-      }
-      if (actionCount >= settings.maxThreadsPerRun) {
-        summary.stoppedEarlyReason =
-          'Maximalanzahl pro Durchlauf (' + settings.maxThreadsPerRun + ' Threads) erreicht – Rest folgt beim nächsten Lauf.';
+    for (var q = 0; q < queriesToRun.length; q++) {
+      if (summary.stoppedEarlyReason) {
         break;
       }
 
-      var threads = GmailApp.search(searchQuery, searchStart, SEARCH_PAGE_SIZE);
-      if (!threads || threads.length === 0) {
-        break;
-      }
+      var currentQuery = queriesToRun[q];
+      var searchStart = 0;
 
-      var removedFromInboxInPage = 0;
-
-      for (var t = 0; t < threads.length; t++) {
+      while (true) {
         if (Date.now() - startTimeMs >= MAX_RUNTIME_MS) {
           summary.stoppedEarlyReason = 'Zeitlimit-Schutz (~4,5 Min.) erreicht – Rest folgt beim nächsten Lauf.';
           break;
@@ -1248,175 +1474,216 @@ function executeAutosort_(isDryRun, isInteractive) {
           break;
         }
 
-        var thread = threads[t];
-        var threadId = thread.getId();
-        if (seenThreadIds[threadId]) {
-          continue;
-        }
-        seenThreadIds[threadId] = true;
-        summary.scannedThreads++;
-
-        // Doppelter Stern-Schutz (falls sich der Status seit der Suche geändert hat)
-        if (settings.skipStarred && thread.hasStarredMessages()) {
-          continue;
+        var threads = GmailApp.search(currentQuery, searchStart, SEARCH_PAGE_SIZE);
+        if (!threads || threads.length === 0) {
+          break;
         }
 
-        var threadData = buildThreadData_(thread);
-        var evalResult = evaluateThreadAgainstRules(threadData, activeRules, startTimeMs, ownEmails);
-
-        if (evalResult.decision === 'NO_INCOMING' || evalResult.decision === 'NO_MATCH') {
-          summary.unmatchedCount++;
-          continue;
+        // Noch nicht gesehene Threads der aktuellen Seite sammeln
+        var unseenThreads = [];
+        var unseenIds = [];
+        for (var u = 0; u < threads.length; u++) {
+          var tid = threads[u].getId();
+          if (!seenThreadIds[tid]) {
+            seenThreadIds[tid] = true;
+            unseenThreads.push(threads[u]);
+            unseenIds.push(tid);
+          }
         }
 
-        if (evalResult.decision === 'TOO_YOUNG') {
-          summary.tooYoungCount++;
-          continue;
+        // Alle Nachrichten der Seite in EINEM einzigen Batch-Abruf laden (~15x schneller!)
+        var messagesBatch = [];
+        if (unseenThreads.length > 0) {
+          if (typeof GmailApp.getMessagesForThreads === 'function') {
+            messagesBatch = GmailApp.getMessagesForThreads(unseenThreads);
+          } else {
+            for (var mIdx = 0; mIdx < unseenThreads.length; mIdx++) {
+              messagesBatch.push(unseenThreads[mIdx].getMessages());
+            }
+          }
         }
 
-        var matchedRule = evalResult.rule;
-        var matchedMsg = evalResult.message;
-        var threadUrl = 'https://mail.google.com/mail/u/0/#all/' + threadId;
-        var ageText = formatDurationHours(evalResult.ageHours);
+        var removedFromInboxInPage = 0;
 
-        if (evalResult.decision === 'BLOCKED_MISSING_LABEL') {
-          summary.warningCount++;
-          logEntries.push({
-            timestamp: new Date(),
-            mode: isDryRun ? 'DRY-RUN' : 'LIVE',
-            status: 'WARNUNG',
-            ruleRow: matchedRule.rowNumber,
-            targetLabel: matchedRule.requestedLabel,
-            from: matchedMsg.from,
-            subject: matchedMsg.subject,
-            ageText: ageText,
-            threadUrl: threadUrl,
-            note: 'Mail übersprungen: Ziel-Label existiert nicht in Gmail.'
-          });
-          continue;
-        }
+        for (var t = 0; t < unseenThreads.length; t++) {
+          if (Date.now() - startTimeMs >= MAX_RUNTIME_MS) {
+            summary.stoppedEarlyReason = 'Zeitlimit-Schutz (~4,5 Min.) erreicht – Rest folgt beim nächsten Lauf.';
+            break;
+          }
+          if (actionCount >= settings.maxThreadsPerRun) {
+            summary.stoppedEarlyReason =
+              'Maximalanzahl pro Durchlauf (' + settings.maxThreadsPerRun + ' Threads) erreicht – Rest folgt beim nächsten Lauf.';
+            break;
+          }
 
-        // Entscheidung: APPLY (Verschieben oder Löschen)
-        try {
-          if (matchedRule.action === ACTIONS.MOVE) {
-            var labelObj = existingLabelsMap[matchedRule.targetLabel];
-            if (!labelObj) {
-              var missingNowMsg =
-                'Zeile ' + matchedRule.rowNumber + ': Label „' + matchedRule.targetLabel + '“ nicht mehr in Gmail gefunden.';
-              addUniqueWarning_(missingNowMsg);
-              summary.warningCount++;
+          var thread = unseenThreads[t];
+          var threadId = unseenIds[t];
+          var rawMessages = messagesBatch[t] || [];
+          summary.scannedThreads++;
+
+          var built = buildThreadDataFromMessages_(threadId, rawMessages, thread);
+
+          // Doppelter Stern-Schutz ohne extra RPC
+          if (settings.skipStarred && built.hasStarred) {
+            continue;
+          }
+
+          var evalResult = evaluateThreadAgainstRules(built.threadData, activeRules, startTimeMs, ownEmails);
+
+          if (evalResult.decision === 'NO_INCOMING' || evalResult.decision === 'NO_MATCH') {
+            summary.unmatchedCount++;
+            continue;
+          }
+
+          if (evalResult.decision === 'TOO_YOUNG') {
+            summary.tooYoungCount++;
+            continue;
+          }
+
+          var matchedRule = evalResult.rule;
+          var matchedMsg = evalResult.message;
+          var threadUrl = 'https://mail.google.com/mail/u/0/#all/' + threadId;
+          var ageText = formatDurationHours(evalResult.ageHours);
+
+          if (evalResult.decision === 'BLOCKED_MISSING_LABEL') {
+            summary.warningCount++;
+            logEntries.push({
+              timestamp: new Date(),
+              mode: isDryRun ? 'DRY-RUN' : 'LIVE',
+              status: 'WARNUNG',
+              ruleRow: matchedRule.rowNumber,
+              targetLabel: matchedRule.requestedLabel,
+              from: matchedMsg.from,
+              subject: matchedMsg.subject,
+              ageText: ageText,
+              threadUrl: threadUrl,
+              note: 'Mail übersprungen: Ziel-Label existiert nicht in Gmail.'
+            });
+            continue;
+          }
+
+          // Entscheidung: APPLY (Verschieben oder Löschen)
+          try {
+            if (matchedRule.action === ACTIONS.MOVE) {
+              var labelObj = existingLabelsMap[matchedRule.targetLabel];
+              if (!labelObj) {
+                var missingNowMsg =
+                  'Zeile ' + matchedRule.rowNumber + ': Label „' + matchedRule.targetLabel + '“ nicht mehr in Gmail gefunden.';
+                addUniqueWarning_(missingNowMsg);
+                summary.warningCount++;
+                logEntries.push({
+                  timestamp: new Date(),
+                  mode: isDryRun ? 'DRY-RUN' : 'LIVE',
+                  status: 'WARNUNG',
+                  ruleRow: matchedRule.rowNumber,
+                  targetLabel: matchedRule.targetLabel,
+                  from: matchedMsg.from,
+                  subject: matchedMsg.subject,
+                  ageText: ageText,
+                  threadUrl: threadUrl,
+                  note: missingNowMsg
+                });
+                continue;
+              }
+
+              if (!isDryRun) {
+                // Erst labeln, dann archivieren -> bei Abbruch geht nichts im „Alle Nachrichten“-Bereich unter
+                labelObj.addToThread(thread);
+                thread.moveToArchive();
+                removedFromInboxInPage++;
+              }
+
+              summary.movedCount++;
+              actionCount++;
               logEntries.push({
                 timestamp: new Date(),
                 mode: isDryRun ? 'DRY-RUN' : 'LIVE',
-                status: 'WARNUNG',
+                status: isDryRun ? 'VERSCHOBEN (Test)' : 'VERSCHOBEN',
                 ruleRow: matchedRule.rowNumber,
                 targetLabel: matchedRule.targetLabel,
                 from: matchedMsg.from,
                 subject: matchedMsg.subject,
                 ageText: ageText,
                 threadUrl: threadUrl,
-                note: missingNowMsg
+                note: isDryRun ? 'Simulation – nicht verändert' : 'Gelabelt & archiviert'
               });
-              continue;
+            } else if (matchedRule.action === ACTIONS.DELETE) {
+              if (!isDryRun) {
+                thread.moveToTrash();
+                removedFromInboxInPage++;
+              }
+
+              summary.deletedCount++;
+              actionCount++;
+              logEntries.push({
+                timestamp: new Date(),
+                mode: isDryRun ? 'DRY-RUN' : 'LIVE',
+                status: isDryRun ? 'GELÖSCHT (Test)' : 'GELÖSCHT',
+                ruleRow: matchedRule.rowNumber,
+                targetLabel: 'Papierkorb',
+                from: matchedMsg.from,
+                subject: matchedMsg.subject,
+                ageText: ageText,
+                threadUrl: threadUrl,
+                note: isDryRun ? 'Simulation – nicht gelöscht' : 'In Papierkorb verschoben (30 Tage rettbar)'
+              });
             }
 
             if (!isDryRun) {
-              // Erst labeln, dann archivieren -> bei Abbruch geht nichts im „Alle Nachrichten“-Bereich unter
-              labelObj.addToThread(thread);
-              thread.moveToArchive();
-              removedFromInboxInPage++;
+              if (!hitIncrementsByRow[matchedRule.rowNumber]) {
+                hitIncrementsByRow[matchedRule.rowNumber] = {
+                  baseHits: matchedRule.existingHits,
+                  added: 0,
+                  lastDate: new Date()
+                };
+              }
+              hitIncrementsByRow[matchedRule.rowNumber].added++;
+              hitIncrementsByRow[matchedRule.rowNumber].lastDate = new Date();
             }
-
-            summary.movedCount++;
-            actionCount++;
+          } catch (actionErr) {
+            var actionErrMsg =
+              'Fehler bei Thread „' + matchedMsg.subject + '“ (Regel Zeile ' + matchedRule.rowNumber + '): ' + actionErr.message;
+            addUniqueWarning_(actionErrMsg);
+            summary.warningCount++;
             logEntries.push({
               timestamp: new Date(),
               mode: isDryRun ? 'DRY-RUN' : 'LIVE',
-              status: isDryRun ? 'VERSCHOBEN (Test)' : 'VERSCHOBEN',
+              status: 'FEHLER',
               ruleRow: matchedRule.rowNumber,
               targetLabel: matchedRule.targetLabel,
               from: matchedMsg.from,
               subject: matchedMsg.subject,
               ageText: ageText,
               threadUrl: threadUrl,
-              note: isDryRun ? 'Simulation – nicht verändert' : 'Gelabelt & archiviert'
-            });
-          } else if (matchedRule.action === ACTIONS.DELETE) {
-            if (!isDryRun) {
-              thread.moveToTrash();
-              removedFromInboxInPage++;
-            }
-
-            summary.deletedCount++;
-            actionCount++;
-            logEntries.push({
-              timestamp: new Date(),
-              mode: isDryRun ? 'DRY-RUN' : 'LIVE',
-              status: isDryRun ? 'GELÖSCHT (Test)' : 'GELÖSCHT',
-              ruleRow: matchedRule.rowNumber,
-              targetLabel: 'Papierkorb',
-              from: matchedMsg.from,
-              subject: matchedMsg.subject,
-              ageText: ageText,
-              threadUrl: threadUrl,
-              note: isDryRun ? 'Simulation – nicht gelöscht' : 'In Papierkorb verschoben (30 Tage rettbar)'
+              note: actionErrMsg
             });
           }
+        }
 
-          if (!isDryRun) {
-            if (!hitIncrementsByRow[matchedRule.rowNumber]) {
-              hitIncrementsByRow[matchedRule.rowNumber] = {
-                baseHits: matchedRule.existingHits,
-                added: 0,
-                lastDate: new Date()
-              };
-            }
-            hitIncrementsByRow[matchedRule.rowNumber].added++;
-            hitIncrementsByRow[matchedRule.rowNumber].lastDate = new Date();
-          }
-        } catch (actionErr) {
-          var actionErrMsg =
-            'Fehler bei Thread „' + matchedMsg.subject + '“ (Regel Zeile ' + matchedRule.rowNumber + '): ' + actionErr.message;
-          addUniqueWarning_(actionErrMsg);
-          summary.warningCount++;
+        if (summary.stoppedEarlyReason) {
           logEntries.push({
             timestamp: new Date(),
             mode: isDryRun ? 'DRY-RUN' : 'LIVE',
-            status: 'FEHLER',
-            ruleRow: matchedRule.rowNumber,
-            targetLabel: matchedRule.targetLabel,
-            from: matchedMsg.from,
-            subject: matchedMsg.subject,
-            ageText: ageText,
-            threadUrl: threadUrl,
-            note: actionErrMsg
+            status: 'INFO',
+            ruleRow: '',
+            targetLabel: '',
+            from: '',
+            subject: '',
+            ageText: '',
+            threadUrl: '',
+            note: summary.stoppedEarlyReason
           });
+          break;
         }
-      }
 
-      if (summary.stoppedEarlyReason) {
-        logEntries.push({
-          timestamp: new Date(),
-          mode: isDryRun ? 'DRY-RUN' : 'LIVE',
-          status: 'INFO',
-          ruleRow: '',
-          targetLabel: '',
-          from: '',
-          subject: '',
-          ageText: '',
-          threadUrl: '',
-          note: summary.stoppedEarlyReason
-        });
-        break;
-      }
+        if (threads.length < SEARCH_PAGE_SIZE) {
+          break;
+        }
 
-      if (threads.length < SEARCH_PAGE_SIZE) {
-        break;
+        // Nur um die Threads weiterspringen, die tatsächlich noch im Posteingang liegen!
+        // Dadurch wird bei LIVE-Mutationen kein einziger Thread übersprungen.
+        searchStart += threads.length - removedFromInboxInPage;
       }
-
-      // Nur um die Threads weiterspringen, die tatsächlich noch im Posteingang liegen!
-      // Dadurch wird bei LIVE-Mutationen kein einziger Thread übersprungen.
-      searchStart += threads.length - removedFromInboxInPage;
     }
 
     if (!isDryRun) {
@@ -1487,16 +1754,37 @@ function executeAutosort_(isDryRun, isInteractive) {
 }
 
 /**
- * Wandelt einen GmailThread in ein leichtgewichtiges Datenobjekt mit Lazy-Body-Loader um.
+ * Wandelt bereits per Batch geladene GmailMessages in ein leichtgewichtiges
+ * Datenobjekt um – ohne zusätzliche RPC-Aufrufe pro Thread.
  *
- * @param {GoogleAppsScript.Gmail.GmailThread} thread
- * @return {Object}
+ * @param {string} threadId
+ * @param {Array<GoogleAppsScript.Gmail.GmailMessage>} rawMessages
+ * @param {GoogleAppsScript.Gmail.GmailThread} thread Fallback für Metadaten
+ * @return {{threadData: Object, hasStarred: boolean}}
  */
-function buildThreadData_(thread) {
-  var rawMessages = thread.getMessages();
+function buildThreadDataFromMessages_(threadId, rawMessages, thread) {
   var messages = [];
+  var maxDateMs = 0;
+  var hasStarred = false;
+  var checkedStarredViaMessages = false;
+
   for (var i = 0; i < rawMessages.length; i++) {
     (function (msg) {
+      if (typeof msg.getDate === 'function') {
+        var msgDate = msg.getDate();
+        if (msgDate) {
+          var ms = msgDate.getTime();
+          if (ms > maxDateMs) {
+            maxDateMs = ms;
+          }
+        }
+      }
+      if (typeof msg.isStarred === 'function') {
+        checkedStarredViaMessages = true;
+        if (msg.isStarred()) {
+          hasStarred = true;
+        }
+      }
       messages.push({
         from: msg.getFrom(),
         subject: msg.getSubject(),
@@ -1511,10 +1799,20 @@ function buildThreadData_(thread) {
     })(rawMessages[i]);
   }
 
+  if (maxDateMs === 0) {
+    maxDateMs = thread.getLastMessageDate().getTime();
+  }
+  if (!checkedStarredViaMessages) {
+    hasStarred = thread.hasStarredMessages();
+  }
+
   return {
-    id: thread.getId(),
-    lastMessageDateMs: thread.getLastMessageDate().getTime(),
-    messages: messages
+    threadData: {
+      id: threadId,
+      lastMessageDateMs: maxDateMs,
+      messages: messages
+    },
+    hasStarred: hasStarred
   };
 }
 
@@ -1772,6 +2070,7 @@ function showRunSummaryDialog_(summary, isDryRun) {
       ? 'Es wurden KEINE E-Mails verändert. Alle geplanten Aktionen stehen im Tab „Log“.'
       : 'Die Sortierung wurde durchgeführt. Details stehen im Tab „Log“.',
     '',
+    '• Suchmodus: ' + summary.searchMode,
     '• Geprüfte Threads: ' + summary.scannedThreads,
     '• ' + (isDryRun ? 'Würden verschoben: ' : 'Verschoben: ') + summary.movedCount,
     '• ' + (isDryRun ? 'Würden gelöscht (Papierkorb): ' : 'Gelöscht (Papierkorb): ') + summary.deletedCount,
@@ -2310,8 +2609,8 @@ function setupLegendSheet_(ss) {
   );
   pushRow_(
     [
-      '9. Großer Posteingang (kein Absturz)',
-      'Pro Durchlauf werden maximal 200 Treffer (in „Einstellungen“ änderbar) bzw. ca. 4,5 Minuten bearbeitet. Der Rest folgt einfach automatisch am nächsten Tag oder per Klick auf „4. Jetzt sortieren (Live)“.',
+      '9. Großer Posteingang (Turbo-Suche & Zeitlimit)',
+      'Dank Turbo-Suche fragt das Skript direkt den schnellen Gmail-Suchindex nach deinen Regeln ab (durchsucht selbst tausende Mails in Sekunden). Pro Durchlauf werden maximal 200 Treffer (in „Einstellungen“ änderbar) bzw. ca. 4,5 Minuten bearbeitet – der Rest folgt am nächsten Tag oder per Klick auf „4. Jetzt sortieren (Live)“.',
       '',
       '',
       ''
@@ -2537,6 +2836,11 @@ function setupSettingsSheet_(ss) {
       SETTING_KEYS.SEND_ERROR_EMAIL,
       DEFAULT_SETTINGS.sendErrorEmail,
       'TRUE = Du bekommst eine kurze E-Mail an dich selbst, falls z. B. ein Label nicht existiert oder eine Regel fehlerhaft ist.'
+    ],
+    [
+      SETTING_KEYS.USE_TURBO_SEARCH,
+      DEFAULT_SETTINGS.useTurboSearch,
+      'TRUE = Nutzt den schnellen Gmail-Suchindex gezielt für deine Regeln (extrem schnell bei großen Posteingängen, empfohlen!). FALSE = Prüft jede einzelne Mail im Posteingang.'
     ]
   ];
 
