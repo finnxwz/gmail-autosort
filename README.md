@@ -1,6 +1,6 @@
 # Gmail Autosort (Google Sheets → Gmail)
 
-Sortiert deinen Gmail-Posteingang automatisch einmal pro Tag anhand einer übersichtlichen Regeltabelle in Google Sheets – inklusive **„Anleitung & Legende (für Dummies)“** direkt im Sheet, **Testmodus (Dry-Run)**, **72-Stunden-Schonfrist**, **Stern-Schutz** und **Tippfehler-Schutz für Labels**.
+Sortiert deinen Gmail-Posteingang automatisch einmal pro Tag anhand einer übersichtlichen Regeltabelle in Google Sheets – inklusive **Turbo-Suche über den Gmail-Index** (für große Posteingänge mit tausenden Mails), **„Anleitung & Legende (für Dummies)“** direkt im Sheet, **Testmodus (Dry-Run)**, **72-Stunden-Schonfrist**, **Stern-Schutz** und **Tippfehler-Schutz für Labels**.
 
 ## Projektdateien
 - `Code.gs` – das komplette Google Apps Script zum direkten Einfügen in dein Google Sheet.
